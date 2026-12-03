@@ -4,7 +4,7 @@ date: "2026-11-19T17:39:00+08:00"
 slug: paimon-hybrid-search
 summary: 先用 SQL 结合全文与向量检索，观察两路候选怎样形成融合结果，再比较 RRF、归一化加权与倒数排名，以及候选范围、排序质量和查询成本之间的取舍。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---

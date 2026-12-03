@@ -4,7 +4,7 @@ date: 2024-11-16
 slug: pushdown1
 summary: 从概念到复杂谓词过滤，解释谓词下推的基本原理。
 tags:
-  - bigdata
+  - lakehouse
 draft: false
 ---
 

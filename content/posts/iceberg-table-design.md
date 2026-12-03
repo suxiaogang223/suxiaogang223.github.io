@@ -4,7 +4,7 @@ date: "2026-12-03T17:58:50+08:00"
 slug: iceberg-table-design
 summary: 从 Catalog、表元数据和快照讲到 Manifest 与数据文件，再用两次订单事件写入验证 Iceberg 怎样读出不同版本的表。
 tags:
-  - bigdata
+  - lakehouse
   - Iceberg
 draft: false
 ---

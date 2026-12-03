@@ -4,7 +4,7 @@ date: "2026-11-19T18:08:00+08:00"
 slug: paimon-index-maintenance
 summary: 用 SQL 对比追加、更新和删除后的查询结果，区分索引覆盖、值的新鲜度与逻辑删除，再讨论持续写入时怎样安排索引维护，以及新鲜度、查询延迟和维护成本之间的取舍。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---

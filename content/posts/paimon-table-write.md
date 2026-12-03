@@ -4,7 +4,7 @@ date: "2026-11-09T09:03:00+08:00"
 slug: paimon-table-write
 summary: 回到订单 123 付款前，跟踪一次更新怎样写成 L0 文件、提交快照，再被 Compaction 整理或被删除记录覆盖。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---

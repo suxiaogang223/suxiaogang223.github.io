@@ -4,7 +4,7 @@ date: "2026-11-19T09:08:00+08:00"
 slug: paimon-vector-index
 summary: 先用 SQL 建立向量索引、查询 Top-K 并加入分类过滤，再解释 IVF、量化、图搜索与 Row ID 回表，以及召回率、读取成本和索引新鲜度之间的取舍。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---

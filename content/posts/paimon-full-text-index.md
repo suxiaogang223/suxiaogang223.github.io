@@ -4,7 +4,7 @@ date: "2026-11-19T09:09:00+08:00"
 slug: paimon-full-text-index
 summary: 先用 SQL 对比任意词匹配、全部词匹配和短语查询，再解释分词、倒排列表、词位置与 BM25，以及检索语义、索引体积和维护成本之间的取舍。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---

@@ -4,7 +4,7 @@ date: "2026-11-09T09:02:00+08:00"
 slug: paimon-table-query
 summary: 追踪订单 123 的一次查询，看 Spark 如何选出候选 Parquet、归并 open 和 paid 两个版本，再读到付款前的状态。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---

@@ -4,7 +4,7 @@ date: "2026-11-09T09:01:00+08:00"
 slug: paimon-table-design
 summary: 跟着订单 123 的创建和付款，从建表走到磁盘上的两个 Parquet 文件，看快照、Manifest 和 LSM Tree 如何组织它们。
 tags:
-  - bigdata
+  - lakehouse
   - Paimon
 draft: false
 ---
