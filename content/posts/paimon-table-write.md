@@ -2,47 +2,20 @@
 title: Paimon（三）表的写入流程
 date: "2026-11-09T09:03:00+08:00"
 slug: paimon-table-write
-summary: 从订单的写入、删除和字段合并 SQL 出发，解释路由、缓冲、有序文件与快照提交，以及版本处理的性能取舍。
+summary: 回到订单 123 付款前，跟踪一次更新怎样写成 L0 文件、提交快照，再被 Compaction 整理或被删除记录覆盖。
 tags:
   - bigdata
   - Paimon
 draft: false
 ---
 
-> Paimon 系列。 [上一篇：表的查询流程](/2026/11/09/paimon-table-query/) · [下一篇：行标识与 Data Evolution](/2026/11/18/paimon-data-evolution/)
+> Paimon 系列 · [上一篇：表的查询流程](/2026/11/09/paimon-table-query/) · [下一篇：行标识与 Data Evolution](/2026/11/18/paimon-data-evolution/)
 
-第二篇从快照找到文件 A 和 B，再把订单 `123` 的多个版本归并成结果。这一篇回到文件产生之前：输入的记录怎样被整理，什么时候对查询可见，删除又怎样让旧行失效。
+上一篇查到订单 `123` 的状态是 `paid`，因为新文件 B 里的版本盖过了旧文件 A 里的 `open`。现在回到只有 A 的时候，看看付款这条变化怎样变成 B。 [示例表与第一次写入](/2026/11/09/paimon-table-design/)
 
-继续采用 Spark SQL，沿用[第一篇创建的订单表](/2026/11/09/paimon-table-design/)。主键为 `(dt, id)`，`dt` 保留创建日，按 `id` 固定分桶。先通过写入前后的查询结果，区分“向表提交什么变化”和“文件里怎样处理这些变化”。
+## 付款怎样写成 B
 
-## 先观察两次写入的结果
-
-依次提交下面两份完整状态，并在每次写入完成后查询。即使表里已经有订单 `123`，`deduplicate` 也会按后续输入替换它的整行状态。
-
-```sql
-INSERT INTO orders (dt, id, status, amount)
-VALUES ('2026-10-08', 123, 'open', 10);
-
-SELECT id, status, amount
-FROM orders
-WHERE dt = '2026-10-08' AND id = 123;
-
-INSERT INTO orders (dt, id, status, amount)
-VALUES ('2026-10-08', 123, 'paid', 10);
-
-SELECT id, status, amount
-FROM orders
-WHERE dt = '2026-10-08' AND id = 123;
-```
-
-两次查询分别返回下面的状态，每次都是一行。
-
-| 查询时刻 | id | status | amount |
-| --- | --- | --- | --- |
-| 第一次写入后 | 123 | open | 10 |
-| 第二次写入后 | 123 | paid | 10 |
-
-如果由 SQL 根据条件修改已有订单，付款操作也可以表达为下面的 `UPDATE`，用于替代第二次 `INSERT`。
+第一篇的第二条 `INSERT INTO` 已经带了订单的完整新值，可以直接交给主键表。假如应用只知道要把状态改成 `paid`，也可以用下面的 Spark SQL 替代那条写入。Spark 先找出匹配的订单，再产生更新后的记录，金额还是 `10`。 [Spark UPDATE](https://paimon.apache.org/docs/2.1/spark/sql-write/#update-table)
 
 ```sql
 UPDATE orders
@@ -50,129 +23,59 @@ SET status = 'paid'
 WHERE dt = '2026-10-08' AND id = 123;
 ```
 
-两种表达都可以让查询看到 `paid`：`INSERT` 直接提供同键的新状态，`UPDATE` 先找到匹配记录再产生修改。它们都需要经过写入与提交，SQL 中的更新并不意味着直接修改旧文件里的几个字节。 [Spark SQL 写入与更新](https://paimon.apache.org/docs/2.1/spark/sql-write/)
+付款沿用原来的 `dt` 和 `id`，因此进入 A 所在桶的写缓冲。缓冲里通常还有其他订单。刷出时，Paimon 按主键和版本顺序处理，同一批里有多条 `123` 就先按表的合并规则整理，再和其他键一起写到新的 L0 文件 B。A 继续保留原有记录。 [写缓冲刷出实现](https://github.com/apache/paimon/blob/release-2.1/paimon-core/src/main/java/org/apache/paimon/mergetree/MergeTreeWriter.java)
 
-## 先把输入整理成有序文件
+## B 写完以后，查询什么时候能看到它
 
-输入可以来自数据库变更或批量计算结果。进入写入链路时，记录带着主键、字段值，以及新增、更新或删除的含义。记录先按分区和桶路由，让同一订单的后续版本进入相同的管理范围。 [Paimon 主键表](https://paimon.apache.org/docs/2.1/primary-key-table/) · [数据分布](https://paimon.apache.org/docs/2.1/primary-key-table/data-distribution/)
-
-<figure>
-  <a href="/assets/images/paimon-table-write/write-lifecycle.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-write/write-lifecycle.webp" width="1254" height="1254" alt="MOR 写入的手绘流程，记录路由并排序刷成 L0 文件后可以先提交快照，后台 Compaction 合并文件后再通过新快照发布替换关系" loading="lazy" decoding="async" /></a>
-  <figcaption>MOR 下，L0 文件可以先提交，Compaction 再通过后续提交发布整理结果。示意图由 AI 生成。</figcaption>
-</figure>
-
-**写缓冲把零散更新整理成有序批次。** 记录按主键和版本顺序组织，再刷成 L0 文件。同一批里的同键记录可以先按 merge engine 合并，减少写出量。缓冲能摊薄排序和文件写入的成本，但会占用内存。文件刷出后，还需要提交才能进入可查询的表状态。 [Paimon LSM Tree](https://paimon.apache.org/docs/2.1/primary-key-table/#lsm-trees)
-
-**Compaction 继续处理不同文件之间的重叠。** 多次刷出可能让同一订单分布在多个文件中。合并任务读取选中的 runs，按主键归并并应用同一套 merge engine，产出新的数据文件。第二篇里查询需要处理多少重叠版本，就与这份整理工作完成了多少有关。 [Paimon Compaction](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/)
-
-## 文件怎样进入已提交的表状态
-
-写入任务汇总新增文件、被替换的文件和相关索引变化，再通过快照发布。对图中的 MOR 例子，可以先把 A、B 两个 L0 文件提交到快照 10；后台 Compaction 生成 C 后，再由快照 11 发布用 C 替换 A、B 的关系。 [Paimon Snapshot](https://paimon.apache.org/docs/2.1/concepts/spec/snapshot/)
-
-所以，刷出、合并、提交可以分别发生。刷出解决数据落盘，合并整理文件中的版本，提交决定哪些变化一起对查询可见。需要在写入侧完成版本处理的路径，还要协调新文件与旧行失效信息的发布时机。 [Paimon Table Mode](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/)
-
-普通 Append 表同样需要生成文件并提交，也可能合并小文件，但省去了按主键合并输入状态的环节。下面继续看主键表里，同一组输入在不同规则下怎样变成结果。
-
-## 同一组输入怎样得到四种结果
-
-第一篇按应用场景介绍了四种 merge engine。先新建一张 `partial-update` 表，看怎样用 SQL 声明“只替换这次提供的非空字段”。这张演示表独立于前面的 `orders`，下面的三次写入从空表开始。
-
-```sql
-CREATE TABLE orders_merge_demo (
-    dt STRING,
-    id BIGINT,
-    status STRING,
-    amount INT
-) PARTITIONED BY (dt)
-TBLPROPERTIES (
-    'primary-key' = 'dt,id',
-    'bucket' = '2',
-    'bucket-key' = 'id',
-    'merge-engine' = 'partial-update'
-);
-
-INSERT INTO orders_merge_demo (dt, id, status, amount)
-VALUES ('2026-10-08', 123, 'open', 10);
-
-INSERT INTO orders_merge_demo (dt, id, status, amount)
-VALUES ('2026-10-08', 123, NULL, 7);
-
-INSERT INTO orders_merge_demo (dt, id, status, amount)
-VALUES ('2026-10-08', 123, 'paid', NULL);
-
-SELECT id, status, amount
-FROM orders_merge_demo
-WHERE dt = '2026-10-08' AND id = 123;
-```
-
-结果保留前一次更新的金额，同时得到新的状态。
-
-| id | status | amount |
-| --- | --- | --- |
-| 123 | paid | 7 |
-
-如果比较其他规则，应分别用新表名建空表，在建表时选择相应的 `merge-engine`，再依次执行同样三次输入。聚合例子还需设置 `'fields.amount.aggregate-function' = 'sum'` 和 `'fields.status.aggregate-function' = 'last_non_null_value'`。这样比较的是同一组输入在不同规则下的结果，不会混入前面演示表的历史数据。 [合并规则](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/) · [聚合函数配置](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/aggregation/)
-
-图中省略相同的主键，只展示状态和金额。这个例子按三次独立提交的先后确定版本。
+文件 B 可能已经落盘，但如果付款的快照还没有成功发布，查询仍会选到只有 A 的状态。Spark 批写会汇总各写入任务的结果再提交。Flink 流写也可能提前刷出文件，由成功完成的 checkpoint 协调发布。当付款对应的新快照正式可读，下一次查询才会看到 A 和 B，并归并出 `paid`。MOR 下，这个提交可以先于后台 Compaction。 [Snapshot](https://paimon.apache.org/docs/2.1/concepts/spec/snapshot/) · [流式写入与 checkpoint](https://paimon.apache.org/docs/2.1/learn-paimon/small-files/)
 
 <figure>
-  <a href="/assets/images/paimon-table-write/engines.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-write/engines.webp" width="1536" height="1024" alt="三条同键记录在四种 merge engine 下的合并结果" loading="lazy" decoding="async" /></a>
-  <figcaption>同一组输入在四张表里各自留下的结果。示意图由 AI 生成。</figcaption>
+  <a href="/assets/images/paimon-table-write/write-lifecycle.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-write/write-lifecycle.webp" width="1254" height="1254" alt="记录按桶路由，排序后刷出 L0 文件并发布快照，后台 Compaction 的结果可由后续快照发布" loading="lazy" decoding="async" /></a>
+  <figcaption>MOR 下，刷出文件、发布快照和发布 Compaction 结果可以发生在不同时刻。示意图由 AI 生成。</figcaption>
 </figure>
 
-- **`deduplicate` 得到 `('paid', NULL)`。** 每次输入替换整行，所以第三次写入也把金额变成了空值。它要求输入准确表达新的整行状态；如果只带局部变化，未提供的字段就可能被覆盖。 [Deduplicate](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/#deduplicate)
+如果 B 准备好时，另一个任务刚提交了别的订单，Paimon 会用更新后的表状态重新校验这批变化。只要变更仍然兼容，写入就可以接着提交。对 Compaction 也是如此，但如果两个任务都准备替换 A 和 B，其中一个先提交以后，另一个准备替换的输入就已经不再有效。单独重试快照发布解决不了这个文件冲突。 [并发控制](https://paimon.apache.org/docs/2.1/concepts/concurrency-control/)
 
-- **`partial-update` 得到 `('paid', 7)`。** 按最新非空值合并时，第二次输入更新金额，第三次输入更新状态。这里的 `NULL` 表示保留已有字段值；业务如果还需要把字段真正清空，就要另外定义这种更新的表达方式。 [Partial Update](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/partial-update/)
+## 什么时候把 A 和 B 换成 C
 
-- **`aggregation` 得到 `('paid', 17)`。** 金额的两次贡献 `10` 和 `7` 相加，状态保留最后一个非空值。同样的 `7` 如果因重试重复输入，结果会继续累加到 `24`。聚合前需要明确去重边界；撤回贡献时，还要考虑所选函数能否处理。 [Aggregation](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/aggregation/)
+先提交 B 让付款尽早可见，也把跨文件归并的工作留给了查询。如果后续订单更新一直这样写，同一桶会不断积累需要一起读的 run。Paimon 的 Universal Compaction 根据 run 数量、大小比例和空间放大挑选合并范围。它可以先整理几个小 run，让较大的文件晚一点重写。需要整理整个桶时，Full Compaction 会把该桶的 run 合到最高层。 [Compaction](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/) · [UniversalCompaction 源码](https://github.com/apache/paimon/blob/release-2.1/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/UniversalCompaction.java)
 
-- **`first-row` 得到 `('open', 10)`。** 后续两次输入都不改变首次保留的内容。因此这组输入虽然出现了付款状态，表中的结果仍是最初那一行。 [First Row](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/first-row/)
+假设一次 Compaction 选中了 A 和 B。它也按主键归并，遇到 `123` 的两个版本时应用同一套规则，再把 `paid` 写进 C。完成提交后，当前查询可以直接使用 C 中的版本。对那些范围没有重叠、也满足其他条件的文件，Paimon 还可以只改层级元数据，省掉重写。 [文件归并与升层源码](https://github.com/apache/paimon/blob/release-2.1/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactTask.java)
 
-同一个金额 `7`，可以表示金额的新值，也可以表示一笔新增贡献，合并规则要与输入含义匹配。版本顺序同样重要：业务上较新的变化未必较晚到达，需要用业务版本表达的新旧关系，不能只靠到达时间推断。 [记录顺序](https://paimon.apache.org/docs/2.1/primary-key-table/sequence-rowkind/)
+流写时，checkpoint 密、每个桶收到的数据少，刷出的 B 这类文件就可能很小。即使每次写出的文件并不小，如果新 run 产生得比 Compaction 整理得更快，同一个键也可能要从很多文件里找。前一种情况要看每批数据怎样分散，后一种要看归并有没有跟上。 [流式写入与小文件](https://paimon.apache.org/docs/2.1/learn-paimon/small-files/)
 
-## DELETE 怎样找到并处理旧行
+## 删除订单后，C 会消失吗
 
-回到前面的 `deduplicate` 表 `orders`，删除订单 `123`，再读一次。
+假设 `123` 的付款版本已经整理到 C。现在删除这笔订单。 [Spark DELETE](https://paimon.apache.org/docs/2.1/spark/sql-write/#delete-from-table)
 
 ```sql
 DELETE FROM orders
 WHERE dt = '2026-10-08' AND id = 123;
-
-SELECT id, status, amount
-FROM orders
-WHERE dt = '2026-10-08' AND id = 123;
 ```
 
-删除提交完成后，查询结果为 **0 行**。这是逻辑记录消失的结果；旧文件中的内容怎样失效、空间何时回收，还需要继续看下面的物理处理过程。
+在这张 MOR 表里，删除可以再写成一条 L0 记录。`_VALUE_KIND` 表示这是删除。下一次点查即使读到 C 里的 `paid`，也会因为更新的删除记录而不返回 `123`。只要 C 里的旧版本还需要被遮住，删除标记就不能丢。等一次 Compaction 同时处理了这个键的相关旧版本，才能把旧行和删除标记一起从新结果里省掉。 [删除记录的文件形态](https://paimon.apache.org/docs/2.1/learn-paimon/understand-files/)
 
-这里有两次不同的定位。执行 SQL 时，先按条件找到需要删除的逻辑记录，再把带主键的删除记录交给写入链路；数据库变更流也可以直接提供这样的删除记录。后续处理旧版本时，Paimon 再用这个主键对应已有数据。 [Paimon 记录与删除](https://paimon.apache.org/docs/2.1/primary-key-table/sequence-rowkind/)
-
-在 MOR 路径里，删除记录可以先进入新文件，查询归并时据此去掉逻辑结果中的订单。删除标记还可能需要继续保留：如果更老的版本仍在其他文件里，过早丢掉标记，后续读取就可能再次看到旧记录。合并必须覆盖相关旧版本，才能安全清理这份删除信息。 [Paimon 文件中的删除记录](https://paimon.apache.org/docs/2.1/learn-paimon/understand-files/)
-
-第一篇介绍了 DV 怎样让查询跳过旧行。生成这些标记时，需要根据旧文件是否参与本次重写，分别处理。
+同一笔删除在其他布局下可以更早落实到文件。Copy-on-Write（COW）可以通过完整合并重写受影响的桶。启用 Deletion Vector 的 Merge-on-Write（MOW）可以继续使用 C，但在写入侧找到旧行的位置，比如第 `42` 行，并在 DV 中把这个位置标为失效。查询读取 C 时跳过这行。无论哪种布局，只要保留的历史快照还引用 C，文件本身就不能回收。 [表模式](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/) · [Lookup Compaction](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/#lookup-compaction)
 
 <figure>
-  <a href="/assets/images/paimon-table-write/dv.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-write/dv.webp" width="1536" height="1024" alt="一条 DELETE 分成重写文件和查找旧文件行号两条路径" loading="lazy" decoding="async" /></a>
-  <figcaption>右侧的 42 是文件内行号，从 0 开始计数。示意图由 AI 生成。</figcaption>
+  <a href="/assets/images/paimon-table-write/dv.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-write/dv.webp" width="1536" height="1024" alt="删除旧记录时，重写文件可以直接省略该行，保留文件则可把旧行位置写入 DV" loading="lazy" decoding="async" /></a>
+  <figcaption>图中的 42 是特定文件内从 0 开始的行位置。示意图由 AI 生成。</figcaption>
 </figure>
 
-- **旧文件参与重写。** 归并输入时可以直接处理订单的旧版本，输出文件省略已经删除的行。
-- **旧文件继续保留。** 先利用有序文件的主键范围缩小候选，再通过查找索引确认 key 和文件内位置。例如定位到 `F3.parquet` 的第 `42` 号位置，就把 `42` 加入这个文件的 DV。 [Lookup Compaction](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/#lookup-compaction)
+## 如果付款消息里只有状态
 
-这里的 `42` 属于特定文件，文件重写后需要按新布局维护位置关系。这也说明为什么生成 DV 要付出查找成本：逻辑主键必须先对应到旧记录的物理位置，才能准确标记它。
+上面的付款记录带了整行，所以 `deduplicate` 可以用新版覆盖旧版。假如支付服务只发来 `('paid', NULL)`，财务服务在此之前发过 `(NULL, 7)`，情况就不同了。以初始值 `('open', 10)` 开始，仍用 `deduplicate` 会得到 `('paid', NULL)`。如果 `7` 是财务服务确认后的新金额，用 `partial-update` 可以各自更新非空字段，得到 `('paid', 7)`。 [Merge Engines](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/) · [Partial Update](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/partial-update/)
 
-删除后的空间回收还需要后续处理。DV 先让查询跳过旧行，文件重写才有机会去掉记录；被替换的旧文件还要等到历史快照不再需要时才能清理。因此，当前结果不可见、文件内部已整理、存储空间已回收，会发生在不同阶段。
+如果 `7` 表示要累计的一笔金额，就可以用 `aggregation` 给金额配 `sum`、给状态配 `last_non_null_value`，得到 `('paid', 17)`。此时重复投递金额会再加一次。如果这张表的用途是保留订单第一次出现时的样子，`first-row` 则会一直保留 `('open', 10)`。 [Aggregation](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/aggregation/) · [First Row](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/first-row/)
 
-## 持续写入时，合并能否跟上
+付款也可能比建单消息先到。用 `deduplicate` 时，如果输入带源端版本，可以配置 `sequence.field`。这样即使版本为 `1` 的 `open` 晚于版本为 `2` 的 `paid` 到达，归并仍能按业务顺序保留 `paid`。 [Sequence 与 Row Kind](https://paimon.apache.org/docs/2.1/primary-key-table/sequence-rowkind/)
 
-偶尔完成一次 Compaction，不能说明系统能长期承受当前写入量。持续进入的数据会不断产生新文件；如果合并能力跟不上，积压就会增长。MOR 查询需要处理更多重叠版本，依赖合并结果的读取路径也可能受到可见进度的影响。 [Paimon Compaction](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/) · [Table Mode](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/)
+## 下游怎样收到从 open 到 paid 的变化
 
-限制写入速度可以抑制积压，但会增加上游等待；增加或独立分配合并资源，则要承担额外计算成本和文件修改的协调工作。第一篇里的读写取舍，在持续运行时还要满足一个条件：长期的整理能力能跟上数据变化。 [异步合并](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/#asynchronous-compaction)
+上一篇的增量查询能读到付款这次提交。假如还有个下游任务维护各状态的订单数，它收到 `paid` 时，还得从 `open` 的计数里减掉一单。默认的 `changelog-producer = none` 不生成完整的更新前后记录，需要旧值时可以由下游按键维护。 [Changelog Producer](https://paimon.apache.org/docs/2.1/primary-key-table/changelog-producer/)
+
+如果源端 CDC 已经给出 `open` 和 `paid` 的完整变化，`input` 可以把这两条记录转交下游。如果源只发了新的 `paid`，`lookup` 可以在 Compaction 时查到旧值，补出前后两行。如果下游可以等一次完整合并，`full-compaction` 会比较两次完整合并的状态，拿到期间的净变化，中间发生的几个状态就可能被合并掉。 [Changelog 的生成方式](https://paimon.apache.org/docs/2.1/primary-key-table/changelog-producer/#choose-a-producer)
 
 ## 总结
 
-主键表的写入链路把持续到来的变更整理成有序文件，再通过提交发布新的表状态。Merge engine 定义这些变更应形成什么结果，Compaction 和 DV 则帮助处理文件中的旧版本。批量写文件、复用保留数据与后台整理相互配合，让表能够持续承接更新。
-
-这种能力需要长期的整理与维护成本。刷出、提交和完成合并可能发生在不同时刻，逻辑删除与空间回收也有各自的进度。因此，写入设计既要选对输入语义，也要让合并资源跟上变化量，才能同时维持可接受的新鲜度、读取成本和存储占用。
-
-下一篇进一步区分业务主键、文件内位置和 Row ID，解释不同列的数据怎样建立对应关系。 [下一篇：行标识与 Data Evolution](/2026/11/18/paimon-data-evolution/)
+订单付款先写出 B，提交快照后读者才看到 `paid`。Compaction 再用 C 整理 A 和 B 的版本，省掉查询时的一部分归并。之后即使删除了订单，C 也可能继续留给历史快照。跟着这笔订单走完一圈，可以区分三个时间点：文件什么时候写出、变化什么时候可见、旧文件什么时候可以回收。 [下一篇：行标识与 Data Evolution](/2026/11/18/paimon-data-evolution/)

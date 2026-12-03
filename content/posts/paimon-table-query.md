@@ -2,98 +2,82 @@
 title: Paimon（二）表的查询流程
 date: "2026-11-09T09:02:00+08:00"
 slug: paimon-table-query
-summary: 沿着一条订单查询，串起快照、Manifest、分区和桶裁剪、扫描任务，以及主键版本合并与过滤的顺序。
+summary: 追踪订单 123 的一次查询，看 Spark 如何选出候选 Parquet、归并 open 和 paid 两个版本，再读到付款前的状态。
 tags:
   - bigdata
   - Paimon
 draft: false
 ---
 
-> Paimon 系列。 [上一篇：表的设计](/2026/11/09/paimon-table-design/) · [下一篇：表的写入流程](/2026/11/09/paimon-table-write/)
+> Paimon 系列 · [上一篇：表的基础与文件结构](/2026/11/09/paimon-table-design/) · [下一篇：表的写入流程](/2026/11/09/paimon-table-write/)
 
-第一篇建立了主键为 `(dt, id)` 的 `orders` 表，并依次写入订单 `123` 的创建和付款记录。这一篇先看查询结果，再沿着查询解释快照、裁剪和版本合并怎样配合。
-
-## 同一个订单，为什么只查到付款后的状态
-
-下面继续采用 Spark SQL，在第一篇两次写入已经完成的基础上执行。独立阅读时，可以先使用[第一篇的建表与写入语句](/2026/11/09/paimon-table-design/)。
+第一篇写了两次订单 `123`。假设付款刚提交，旧文件 A 仍有 `open`，新文件 B 已经有 `paid`。这时查 `orders` 会返回一行 `(123, 'paid', 10)`。把同一条查询换到 `order_events`，则会读到两条事件。下面只跟踪主键表的 Merge-on-Read（MOR）查询，看它从两个物理版本里怎样选出一行。 [建表与示例数据](/2026/11/09/paimon-table-design/) · [Merge On Read](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/#merge-on-read)
 
 ```sql
 SELECT id, status, amount
 FROM orders
-WHERE dt = '2026-10-08'
-  AND id = 123
-  AND status = 'paid';
+WHERE dt = '2026-10-08' AND id = 123;
 ```
 
-预期结果是付款后的状态。
+## 用订单号排除无关文件
 
-| id | status | amount |
-| --- | --- | --- |
-| 123 | paid | 10 |
+普通批量查询默认选最新快照。这里选到了付款后的快照，即使查询期间又有人提交退款，这次仍然沿用已选定的文件集合。`dt` 把查找范围缩到建单当天。`id` 又恰好是这张表的完整固定桶键，Paimon 可以算出目标桶。去掉日期条件，其他分区仍可能有同一个 `id`。 [Spark 批量查询](https://paimon.apache.org/docs/2.1/spark/sql-query/#batch-query) · [主键过滤与数据裁剪](https://paimon.apache.org/docs/2.1/primary-key-table/query-performance/#data-skipping-by-primary-key-filter)
 
-再把状态条件改为 `open`。
+假设目标桶里还有其他订单的文件。下面四个文件的主键范围可以直接从 Manifest 读到。A 和 B 是第一篇的两个 L0 文件，D 和 E 来自此前的整理。
 
-```sql
-SELECT id, status, amount
-FROM orders
-WHERE dt = '2026-10-08'
-  AND id = 123
-  AND status = 'open';
-```
+| 文件 | 层级 | `id` 范围 | 查询 `id = 123` 时的判断 |
+| --- | --- | --- | --- |
+| A | L0 | `[100, 159]` | 候选，包含旧版 `open`。 |
+| B | L0 | `[119, 149]` | 候选，包含新版 `paid`。 |
+| D | L1 | `[160, 220]` | 范围不相交，规划时跳过。 |
+| E | L1 | `[110, 131]` | 范围覆盖 `123`，但实际上没有这一行。 |
 
-这次结果为 **0 行**。即使旧文件里还存在 `open`，它也不再是这笔订单的当前状态。查询必须先判断版本关系，才能决定状态条件是否成立。
+Paimon 不用打开 D 就能排除它。E 则说明范围命中只代表文件**可能**包含这个键。打开候选文件后，如果主键条件可以下推，Parquet Reader 还能按 row group 统计跳过部分数据。在这个例子里，A、B 和 E 的范围重叠，规划器要把需要一起归并的输入放进同一个扫描任务（split）。桶里其他互不重叠的范围可以分开读，所以一个桶也能有多个扫描任务。 [文件统计裁剪源码](https://github.com/apache/paimon/blob/release-2.1/paimon-core/src/main/java/org/apache/paimon/operation/KeyValueFileStoreScan.java#L117-L165) · [Parquet 谓词下推](https://parquet.apache.org/docs/file-format/bloomfilter/) · [Paimon 查询性能](https://paimon.apache.org/docs/2.1/primary-key-table/query-performance/)
 
-## 从 SQL 走到文件读取
+## 读到 A 和 B 后，为什么只返回 paid
 
-下面以仍需读时合并的 MOR 路径为例，合并规则使用 `deduplicate`，选定的快照已包含付款。读取要同时做到两件事：减少无关数据的扫描，并保留判断当前版本所需的信息。
+Reader 沿着各个有序输入向前读。Paimon Java 的一种实现用最小堆比较各路当前的主键。遇到 `123` 时，E 没有对应记录，A 和 B 则各贡献一个版本。Reader 根据内部序列确定 B 更新，`deduplicate` 就留下 B 的整行。即使查询只投影 `status`，这里也还得读出归并所需的键、序列和记录类型，最后才只返回用户选的列。 [归并 Reader 源码](https://github.com/apache/paimon/blob/release-2.1/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/SortMergeReaderWithMinHeap.java) · [Sequence 与 Row Kind](https://paimon.apache.org/docs/2.1/primary-key-table/sequence-rowkind/)
+
+现在给原查询再加一个 `AND status = 'open'`，结果应该为空。若扫描时因为 B 只有 `paid` 就先把它扔掉，归并阶段只剩 A，反而会错把旧的 `open` 返回。对这次 MOR 查询，`id` 可以用来找候选版本，`status` 要等两个版本归并完再判断。等 A、B 的版本已经提前合在一个文件里，这一步的跨文件归并就可以省掉。 [Merge On Read](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/#merge-on-read)
 
 <figure>
-  <a href="/assets/images/paimon-table-query/query-flow.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-query/query-flow.webp" width="1254" height="1254" alt="MOR 查询的手绘流程，从 Snapshot 和 Manifest 到分区与桶裁剪，把 A、B 两个版本组织进同一扫描任务，按主键合并后再过滤状态，得到订单 123 的 paid 记录" loading="lazy" decoding="async" /></a>
-  <figcaption>以 MOR 下的 deduplicate 表为例。先保留完整的同键版本，再判断合并后的状态。示意图由 AI 生成。</figcaption>
+  <a href="/assets/images/paimon-table-query/query-flow.webp" target="_blank" rel="noopener noreferrer"><img src="/assets/images/paimon-table-query/query-flow.webp" width="1254" height="1254" alt="MOR 查询按快照和主键裁剪文件，将 A 和 B 的同键版本归并，再过滤状态" loading="lazy" decoding="async" /></a>
+  <figcaption>A 和 B 都参与同键归并，筛选状态时只看合并后的那一行。示意图由 AI 生成。</figcaption>
 </figure>
 
-## 先确定这次读哪个表状态
+## 把点查改成范围统计
 
-找到表后，查询选定要读取的快照，后续文件规划和读取都围绕这个状态展开。例如选中付款后的快照，即使执行期间又提交了退款更新，这次读取仍按已经选定的状态处理。新的提交留给后续选择相应快照的查询。 [Paimon Snapshot](https://paimon.apache.org/docs/2.1/concepts/spec/snapshot/)
+如果要核对当天一段订单号的金额，可以把 `id = 123` 换成范围。查询仍能跳过其他日期，但连续的订单号通常分散在多个哈希桶，各桶需要分别做文件裁剪和归并。 [Spark 查询优化](https://paimon.apache.org/docs/2.1/spark/sql-query/#query-optimization)
 
-快照选定之后，查询沿着第一篇的引用关系找到 Schema、Manifest List 和 Manifest。目录中即使还有其他数据文件，也要根据这次快照的元数据判断是否属于读取范围。历史文件如何保留，已经在第一篇讨论；这里继续看确定范围之后怎样规划扫描。
+```sql
+SELECT COUNT(*) AS order_count, SUM(amount) AS total_amount
+FROM orders
+WHERE dt = '2026-10-08' AND id BETWEEN 100 AND 199;
+```
 
-## 用查询条件缩小候选文件范围
+只使用第一篇的两次写入时，结果是 `(1, 10)`。把表换成 `order_events` 则得到 `(2, 20)`。这个差异来自计数的对象：查询 `orders` 时，A 和 B 要先归成一笔订单，随后才参与 `COUNT` 和 `SUM`。 [Paimon 查询性能](https://paimon.apache.org/docs/2.1/primary-key-table/query-performance/)
 
-这条 SQL 的三个条件，能提前发挥的作用不同。
+## 回看付款前，或者只看这次变化
 
-- **`dt = '2026-10-08'`** 可以排除其他日期的分区。
-- **`id = 123`** 给出了完整的固定桶键，可以定位相应的桶。桶内文件的主键范围还能帮助排除不可能含有这个 key 的文件。
-- **`status = 'paid'`** 要判断的是订单当前状态。对仍需合并的文件，这个条件需要等到版本关系确定后再应用。 [Paimon 数据分布](https://paimon.apache.org/docs/2.1/primary-key-table/data-distribution/) · [MOR 过滤](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/#merge-on-read)
+当前状态是 `paid`。如果想确认付款前是不是 `open`，可以先查 `orders$snapshots`，再指定创建订单后的快照。下面用 `1` 代表那个快照 ID。Spark 3.3+ 支持这类历史查询，前提是相应快照和文件仍被保留。 [Spark Time Travel](https://paimon.apache.org/docs/2.1/spark/sql-query/#batch-time-travel) · [Snapshots 系统表](https://paimon.apache.org/docs/2.1/concepts/system-tables/#snapshots-table)
 
-Manifest 中的分区和文件统计，让查询可以在读取数据之前缩小候选范围。范围覆盖 `123` 的文件仍可能不含这个 key，因此裁剪后留下的文件还需要继续读取和判断。 [Paimon Manifest](https://paimon.apache.org/docs/2.1/concepts/spec/manifest/)
+```sql
+SELECT snapshot_id, commit_kind, commit_time
+FROM `orders$snapshots`
+ORDER BY snapshot_id;
 
-列裁剪则减少要读取和解码的列。除了输出列 `id`、`status`、`amount`，读取阶段还要保留完成过滤与版本归并所需的信息，例如完整主键和版本顺序。合并结束后，这些内部信息才可以从最终输出中去掉。
+SELECT id, status, amount
+FROM orders VERSION AS OF 1
+WHERE dt = '2026-10-08' AND id = 123;
+```
 
-## 为什么状态过滤要等到版本合并之后
+上面会读到当时的订单状态 `open`。如果下游已经消费到这个快照，只想接收之后发生的付款，就可以做增量查询。假设付款对应快照 `2`，下面的 Spark SQL 扩展函数读的是 `(1, 2]` 之间的变化。能否直接拿到更新前的 `open`，取决于写入侧的 changelog 配置。 [Spark 批量增量读](https://paimon.apache.org/docs/2.1/spark/sql-query/#batch-incremental) · [Changelog Producer](https://paimon.apache.org/docs/2.1/primary-key-table/changelog-producer/)
 
-开头两条查询的差异，在文件层体现为版本处理的先后。假设旧版 `open` 在 A 文件，新版 `paid` 在 B 文件。如果先用 `status = 'open'` 把 B 排除，后续就只能读到旧版，错误地把订单当作未付款。
-
-正确顺序是把 A 和 B 中同键的记录一起处理，得到当前的 `paid`，再判断是否满足 `status = 'open'`，结果应为空。换回原查询的 `status = 'paid'`，才会返回这笔订单。 [Paimon MOR](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/#merge-on-read)
-
-这里的分区字段和主键不会随状态变化，用它们裁剪仍能保留同键的新旧版本。可变字段的过滤则要结合合并规则判断能否提前。查询优化既要减少读取，也要保持这些版本关系完整。
-
-## 把候选文件组织成扫描任务
-
-裁剪后的文件会被组织成扫描任务，也就是 splits。一个任务可以涉及多个文件。对需要读时归并的主键表，同一桶内主键范围重叠的输入，要在相应的归并范围内一起处理。图中的 A 和 B 就属于这样的输入，独立输出它们会返回订单的两个版本。 [Paimon Sorted Runs](https://paimon.apache.org/docs/2.1/primary-key-table/#sorted-runs)
-
-任务划分还影响并行度。能独立读取的文件更容易拆开执行，需要归并的范围则要保留必要的协作。任务过细会增加调度和文件打开的开销，过粗又可能让少数任务处理过多数据。Compaction 改变文件大小和重叠程度，也会影响后续查询的任务划分。 [Paimon Compaction](https://paimon.apache.org/docs/2.1/primary-key-table/compaction/)
-
-## 从有序记录得到查询结果
-
-扫描任务推进各个有序输入，把相同主键的记录放到一起，再按版本顺序应用 merge engine。这里使用 `deduplicate`，因此订单 `123` 的 `open` 被后来的 `paid` 替换。随后判断状态条件，只把满足条件的业务列输出。删除记录也参与这一步，使对应 key 从逻辑结果中消失。 [Paimon 主键表](https://paimon.apache.org/docs/2.1/primary-key-table/)
-
-如果读取的文件已经完成版本整理，就可以省去这部分跨文件归并。带 Deletion Vector（DV）的文件还需要跳过已失效的位置。第一篇比较的几种读写模式，在这里体现为不同的实际读取工作；查询仍要得到选定快照所定义的逻辑结果。 [Paimon Table Mode](https://paimon.apache.org/docs/2.1/primary-key-table/table-mode/)
+```sql
+SELECT id, status, amount
+FROM paimon_incremental_query('orders', 1, 2);
+```
 
 ## 总结
 
-Paimon 的读路径把物理文件还原为选定表状态下的逻辑记录。快照确定读取范围，裁剪减少无关 I/O，扫描任务分摊执行工作，版本处理保证同一主键的变化得到正确结果。这些环节共同支撑了持续更新数据上的一致查询。
-
-减少扫描必须以保留正确的版本关系为前提。能提前使用的条件和能拆出的并行任务，都受到物理布局与合并规则约束。理解这条边界，才能判断查询成本来自无关数据读取、版本归并，还是任务组织，并进一步选择改善文件布局或调整读写成本的分配。
-
-下一篇看写入怎样生成这些文件，以及文件和删除信息怎样进入已提交的表状态。 [下一篇：表的写入流程](/2026/11/09/paimon-table-write/)
+查订单 `123` 时，快照决定可以看到哪次提交，主键条件帮忙排除无关文件。只要 A 和 B 仍包含同一订单的不同版本，查询就要先归并出 `paid`，再判断状态条件或计算金额。选付款前的快照时，B 还没有参与读取，结果自然是 `open`。 [下一篇：表的写入流程](/2026/11/09/paimon-table-write/)
